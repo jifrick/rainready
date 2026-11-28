@@ -19,3 +19,5 @@ env/
 .idea/
 *.md
 *.log
+*.webm
+*.mp4

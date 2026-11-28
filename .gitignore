@@ -16,3 +16,7 @@ env/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local large video captures
+*.webm
+*.mp4
