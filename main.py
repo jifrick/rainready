@@ -26,6 +26,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# Prevent httpx from logging full request URLs (which contain Google Weather API query parameters) to Cloud Logging
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 logger = logging.getLogger("rainready")
 
 # Official google-genai (>=3.2.0) clients:
@@ -35,7 +39,7 @@ client: Optional[genai.Client] = None
 beta_client: Optional[genai.Client] = None
 
 
-def _init_genai_clients() -> tuple[genai.Client, genai.Client]:
+def _init_genai_clients(force_refresh: bool = False) -> tuple[genai.Client, genai.Client]:
     global client, beta_client
     load_dotenv(override=True)
     if not os.environ.get("GEMINI_API_KEY", "").strip():
@@ -43,15 +47,15 @@ def _init_genai_clients() -> tuple[genai.Client, genai.Client]:
             status_code=503,
             detail="GEMINI_API_KEY is not configured in .env or environment variables.",
         )
-    if client is None or beta_client is None:
-        client = genai.Client()
-        beta_client = genai.Client(http_options={"api_version": "v1beta"})
+    if force_refresh or client is None or beta_client is None:
+        client = genai.Client(http_options={"timeout": 60000})
+        beta_client = genai.Client(http_options={"api_version": "v1beta", "timeout": 30000})
     return client, beta_client
 
 
 if os.environ.get("GEMINI_API_KEY", "").strip():
-    client = genai.Client()
-    beta_client = genai.Client(http_options={"api_version": "v1beta"})
+    client = genai.Client(http_options={"timeout": 60000})
+    beta_client = genai.Client(http_options={"api_version": "v1beta", "timeout": 30000})
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -903,46 +907,62 @@ async def _run_stage1_decision_gate(
     shared_input: str,
 ) -> dict[str, Any]:
     """Stage 1 — Fast Calibration Gate (`gemini-decision-1` on `beta_client.decisions.create`)."""
-    decision = await asyncio.to_thread(
-        v1beta_client.decisions.create,
-        model=MODEL_IDS["decisions"],
-        input=shared_input,
-        questions={
-            "escalate_alert": {
-                "type": "noul",
-                "instructions": "Should this location trigger a flood watch or warning based on forecast rainfall intensity, sustained duration, historical flood vulnerability, and citizen reports?",
-            },
-            "risk_level": {
-                "type": "choice",
-                "instructions": "Classify the flood risk level for this neighborhood over the current and upcoming 6-hour rainfall window.",
-                "criteria": {
-                    "high_danger": (
-                        "Sustained heavy rain exceeding the street's drainage threshold across its saturation window, "
-                        "active >=30mm/hr cloudburst, or knee-deep citizen waterlogging reports."
-                    ),
-                    "low_risk": (
-                        "Dry or light rainfall safely below the street's drainage threshold with no hazardous waterlogging reports."
-                    ),
-                    "other": (
-                        "Ambiguous, contradictory, or unreadable sensor/report input requiring manual review."
-                    ),
-                    "watch_level": (
-                        "Moderate sustained rain approaching the drainage threshold, short burst near threshold, "
-                        "blocked drain report, or ankle-deep curb ponding."
-                    ),
+    active_beta = v1beta_client
+    decision = None
+    last_err: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            decision = await asyncio.to_thread(
+                active_beta.decisions.create,
+                model=MODEL_IDS["decisions"],
+                input=shared_input,
+                questions={
+                    "escalate_alert": {
+                        "type": "noul",
+                        "instructions": "Should this location trigger a flood watch or warning based on forecast rainfall intensity, sustained duration, historical flood vulnerability, and citizen reports?",
+                    },
+                    "risk_level": {
+                        "type": "choice",
+                        "instructions": "Classify the flood risk level for this neighborhood over the current and upcoming 6-hour rainfall window.",
+                        "criteria": {
+                            "high_danger": (
+                                "Sustained heavy rain exceeding the street's drainage threshold across its saturation window, "
+                                "active >=30mm/hr cloudburst, or knee-deep citizen waterlogging reports."
+                            ),
+                            "low_risk": (
+                                "Dry or light rainfall safely below the street's drainage threshold with no hazardous waterlogging reports."
+                            ),
+                            "other": (
+                                "Ambiguous, contradictory, or unreadable sensor/report input requiring manual review."
+                            ),
+                            "watch_level": (
+                                "Moderate sustained rain approaching the drainage threshold, short burst near threshold, "
+                                "blocked drain report, or ankle-deep curb ponding."
+                            ),
+                        },
+                    },
+                    "severity_score": {
+                        "type": "score",
+                        "instructions": "Rate expected street waterlogging severity across 3 ordered levels from minor pooling to severe waterlogging.",
+                        "criteria": [
+                            "No flooding or minor surface dampness; storm drains flowing well within capacity.",
+                            "Localized curb/ankle-deep pooling, partial drain blockage, or runoff nearing capacity.",
+                            "Severe knee-deep or impassable street waterlogging from sustained over-threshold rain.",
+                        ],
+                    },
                 },
-            },
-            "severity_score": {
-                "type": "score",
-                "instructions": "Rate expected street waterlogging severity across 3 ordered levels from minor pooling to severe waterlogging.",
-                "criteria": [
-                    "No flooding or minor surface dampness; storm drains flowing well within capacity.",
-                    "Localized curb/ankle-deep pooling, partial drain blockage, or runoff nearing capacity.",
-                    "Severe knee-deep or impassable street waterlogging from sustained over-threshold rain.",
-                ],
-            },
-        },
-    )
+            )
+            break
+        except Exception as exc:
+            last_err = exc
+            err_str = str(exc).lower()
+            if attempt < 2 and any(m in err_str for m in ("429", "503", "500", "unavailable", "disconnected", "timeout", "timed out", "reset", "eof")):
+                _, active_beta = _init_genai_clients(force_refresh=True)
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            raise
+    if decision is None:
+        raise RuntimeError(f"Decision 1 failed: {last_err}")
 
     escalate_ans = decision.answers["escalate_alert"]
     risk_ans = decision.answers["risk_level"]
@@ -1012,49 +1032,59 @@ HEADLINE & DURATION INSTRUCTIONS FOR {zone['name']}:
 - Ensure `hourly_breakdown` contains all 6 entries ("Now", "+1h", "+2h", "+3h", "+4h", "+5h") matching the 6-hour forecast."""
 
     response_schema = Stage2ActionableReasoning.model_json_schema()
-    neon_model = MODEL_IDS["frontier_fast"]
+    # Primary: gemini-4-neon (medium); resilient fallback: gemini-4-hydrogen (medium) on transient timeout/overload
+    model_candidates = [MODEL_IDS["frontier_fast"], MODEL_IDS["fast_workhorse"]]
 
     last_err: Optional[Exception] = None
-    for attempt in range(2):
-        try:
-            interaction = await asyncio.to_thread(
-                v1_client.interactions.create,
-                model=neon_model,
-                system_instruction=SYSTEM_INSTRUCTION,
-                input=stage2_prompt,
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": response_schema,
-                },
-                generation_config={"thinking_level": "medium"},
-            )
-            output_text = getattr(interaction, "output_text", None)
-            if not output_text:
-                output_text = "".join(
-                    part.text
-                    for step in getattr(interaction, "steps", [])
-                    if getattr(step, "type", "") == "model_output"
-                    for part in getattr(step, "content", [])
-                    if getattr(part, "type", "") == "text"
+    active_v1 = v1_client
+    for target_model in model_candidates:
+        for attempt in range(2):
+            try:
+                interaction = await asyncio.to_thread(
+                    active_v1.interactions.create,
+                    model=target_model,
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    input=stage2_prompt,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": response_schema,
+                    },
+                    generation_config={"thinking_level": "medium"},
                 )
-            if not output_text:
-                raise RuntimeError("Empty output_text returned from gemini-4-neon.")
+                output_text = getattr(interaction, "output_text", None)
+                if not output_text:
+                    output_text = "".join(
+                        part.text
+                        for step in getattr(interaction, "steps", [])
+                        if getattr(step, "type", "") == "model_output"
+                        for part in getattr(step, "content", [])
+                        if getattr(part, "type", "") == "text"
+                    )
+                if not output_text:
+                    raise RuntimeError(f"Empty output_text returned from {target_model}.")
 
-            parsed = Stage2ActionableReasoning.model_validate_json(output_text)
-            routing_meta = {
-                "decision_model": stage1_gate["model"],
-                "reasoning_model": neon_model,
-                "thinking_level": "medium",
-            }
-            return parsed, routing_meta, getattr(interaction, "id", None)
-        except Exception as exc:
-            last_err = exc
-            err_str = str(exc)
-            if attempt == 0 and ("429" in err_str or "503" in err_str or "UNAVAILABLE" in err_str):
-                await asyncio.sleep(1.5)
-                continue
-            break
+                parsed = Stage2ActionableReasoning.model_validate_json(output_text)
+                routing_meta = {
+                    "decision_model": stage1_gate["model"],
+                    "reasoning_model": target_model,
+                    "thinking_level": "medium",
+                }
+                return parsed, routing_meta, getattr(interaction, "id", None)
+            except Exception as exc:
+                last_err = exc
+                err_str = str(exc).lower()
+                transient_markers = (
+                    "429", "503", "500", "unavailable", "disconnected",
+                    "timeout", "timed out", "reset", "eof", "getaddrinfo", "11001", "connect",
+                )
+                if attempt == 0 and any(m in err_str for m in transient_markers):
+                    logger.warning("Transient %s error (%s); refreshing client & retrying...", target_model, exc)
+                    active_v1, _ = _init_genai_clients(force_refresh=True)
+                    await asyncio.sleep(1.5)
+                    continue
+                logger.warning("Model %s failed (%s); falling back if available.", target_model, exc)
+                break
 
     logger.exception("Stage 2 gemini-4-neon call failed: %s", last_err)
     raise HTTPException(

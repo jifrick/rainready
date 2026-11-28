@@ -1387,7 +1387,7 @@
 
     function toggleAiDisclosure(id) {
       state.aiDisclosureOpen[id] = !state.aiDisclosureOpen[id];
-      renderResidentInspector();
+      renderResidentInspector(true);
     }
 
     document.getElementById('reset-demo-btn')?.addEventListener('click', async () => {
@@ -1642,7 +1642,7 @@
       `;
     }
 
-    function renderResidentInspector() {
+    function renderResidentInspector(preserveScroll = false) {
       const inspectorShell = document.getElementById('resident-inspector');
       const content = document.getElementById('inspector-content');
       const item = getActiveItem();
@@ -1872,6 +1872,9 @@
           </span>
         </button>
       `;
+      if (!preserveScroll) {
+        content.scrollTop = 0;
+      }
     }
 
     function renderReviewerDrawer() {
